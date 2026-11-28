@@ -354,6 +354,9 @@ struct FileStorageConfig {
     int64_t total_size_limit =
         2ULL * 1024 * 1024 * 1024 * 1024;  // Maximum total storage size (2 TB)
 
+    // Concurrent bucket jobs, including staging, writing, and master ACK.
+    int32_t offload_write_workers = 1;
+
     // Interval between heartbeats sent to the control plane (in seconds)
     uint32_t heartbeat_interval_seconds = 10;
 
@@ -1230,6 +1233,8 @@ class BucketStorageBackend : public StorageBackendInterface {
         object_bucket_map_;
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_eviction_keys_;
     std::unordered_set<std::string> GUARDED_BY(mutex_) pending_write_keys_;
+    // Locally readable buckets whose master publication is still in flight.
+    std::unordered_set<int64_t> GUARDED_BY(mutex_) publishing_buckets_;
     int64_t pending_eviction_size_ GUARDED_BY(mutex_) = 0;
     int64_t pending_write_size_ GUARDED_BY(mutex_) = 0;
     std::map<int64_t, std::shared_ptr<BucketMetadata>> GUARDED_BY(

@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <cmath>
@@ -5535,5 +5536,106 @@ TEST_F(StorageBackendTest, BucketBatchLoadRejectsShortRead) {
 }
 
 #endif
+
+TEST_F(StorageBackendTest, PublishingBucketCannotBeEvictedByAnotherWriter) {
+    for (auto policy :
+         {BucketEvictionPolicy::FIFO, BucketEvictionPolicy::LRU}) {
+        const auto directory =
+            fs::path(data_path) / std::to_string(int(policy));
+        fs::create_directories(directory);
+        FileStorageConfig config;
+        config.storage_filepath = directory.string();
+        BucketBackendConfig buckets;
+        buckets.eviction_policy = policy;
+        buckets.max_total_size = 100 * 1024;
+        BucketStorageBackend backend(config, buckets);
+        ASSERT_TRUE(backend.Init());
+        std::string data(64 * 1024, 'a');
+        std::unordered_map<std::string, std::vector<Slice>> first{
+            {"first", {{data.data(), data.size()}}}};
+        std::unordered_map<std::string, std::vector<Slice>> second{
+            {"second", {{data.data(), data.size()}}}};
+        std::promise<void> publishing, release;
+        auto released = release.get_future().share();
+        auto writer = std::async(std::launch::async, [&] {
+            return backend.BatchOffload(first, [&](const auto&, auto&) {
+                publishing.set_value();
+                released.wait();
+                return ErrorCode::OK;
+            });
+        });
+        EXPECT_EQ(publishing.get_future().wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        std::vector<std::string> evicted;
+        auto on_eviction = [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            evicted.insert(evicted.end(), keys.begin(), keys.end());
+            return {};
+        };
+        auto complete = [](const auto&, auto&) { return ErrorCode::OK; };
+        // Quota fits one bucket. Both reactive and proactive eviction must
+        // leave a locally readable bucket alone until its master ACK finishes.
+        EXPECT_FALSE(backend.BatchOffload(second, complete, on_eviction));
+        backend.EvictAboveDiskWatermark(0.5, 0.25, on_eviction);
+        EXPECT_TRUE(evicted.empty());
+        std::string loaded(data.size(), '\0');
+        std::unordered_map<std::string, Slice> reads{
+            {"first", {loaded.data(), loaded.size()}}};
+        EXPECT_TRUE(backend.BatchLoad(reads));
+        EXPECT_EQ(loaded, data);
+        release.set_value();
+        EXPECT_TRUE(writer.get());
+        EXPECT_TRUE(backend.BatchOffload(second, complete, on_eviction));
+        EXPECT_EQ(evicted, std::vector<std::string>{"first"});
+    }
+}
+
+TEST_F(StorageBackendTest, ConcurrentBucketWritesReadBackAndRollbackFailedAck) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig buckets;
+    buckets.eviction_policy = BucketEvictionPolicy::LRU;
+    BucketStorageBackend backend(config, buckets);
+    ASSERT_TRUE(backend.Init());
+    std::promise<void> first_publishing, second_publishing;
+    auto first_ready = first_publishing.get_future().share();
+    auto second_ready = second_publishing.get_future().share();
+    auto write = [&](std::string key, char fill, bool fail) {
+        std::string data(64 * 1024, fill);
+        std::unordered_map<std::string, std::vector<Slice>> batch{
+            {key, {{data.data(), data.size()}}}};
+        return backend.BatchOffload(
+            batch, [&](const auto&, auto&) -> ErrorCode {
+                // Hold both publications concurrently, proving no global lock
+                // is held across writing/ACK. A failed ACK rolls back only its
+                // bucket.
+                (fail ? first_publishing : second_publishing).set_value();
+                const auto& other = fail ? second_ready : first_ready;
+                EXPECT_EQ(other.wait_for(std::chrono::seconds(5)),
+                          std::future_status::ready);
+                if (fail) throw std::runtime_error("injected ACK failure");
+                return ErrorCode::OK;
+            });
+    };
+    auto failed = std::async(std::launch::async, write, "failed", 'f', true);
+    auto good = std::async(std::launch::async, write, "good", 'g', false);
+    EXPECT_FALSE(failed.get());
+    ASSERT_TRUE(good.get());
+    EXPECT_EQ(backend.GetLruIndexSizeForTest(), 1);
+    std::unordered_map<std::string, StorageObjectMetadata> metadata;
+    ASSERT_TRUE(backend.BatchQuery({"good", "failed"}, metadata));
+    ASSERT_EQ(metadata.size(), 1);
+    ASSERT_TRUE(metadata.count("good"));
+    std::string loaded(64 * 1024, '\0');
+    std::unordered_map<std::string, Slice> reads{
+        {"good", {loaded.data(), loaded.size()}}};
+    ASSERT_TRUE(backend.BatchLoad(reads));
+    EXPECT_EQ(loaded, std::string(64 * 1024, 'g'));
+    // Failed publication's reservation/index/files must not block retry.
+    std::string retry_data = "retry";
+    std::unordered_map<std::string, std::vector<Slice>> retry{
+        {"failed", {{retry_data.data(), retry_data.size()}}}};
+    EXPECT_TRUE(backend.BatchOffload(retry, nullptr));
+}
 
 }  // namespace mooncake::test

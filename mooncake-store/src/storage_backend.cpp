@@ -1900,7 +1900,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
                 bucket->last_access_ns_.store(ts, std::memory_order_relaxed);
             }
             buckets_.emplace(bucket_id, std::move(bucket));
-            lru_index_.emplace(ts, bucket_id);
+            publishing_buckets_.insert(bucket_id);
+            // Add to the eviction index only after the master ACK succeeds.
             ObserveDiskUsageLocked();
         }
         if (duplicate_found) {
@@ -1920,7 +1921,17 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
     // complete_handler before the RPC); int64_t fields carry the metadata
     // from BuildBucket unchanged.
     if (complete_handler != nullptr) {
-        auto error_code = complete_handler(bucket_keys, metadatas);
+        ErrorCode error_code;
+        try {
+            error_code = complete_handler(bucket_keys, metadatas);
+        } catch (const std::exception& error) {
+            LOG(ERROR) << "Complete handler threw: " << error.what();
+            RollbackCommittedBucket(bucket_id, bucket_keys);
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        } catch (...) {
+            RollbackCommittedBucket(bucket_id, bucket_keys);
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        }
         if (error_code != ErrorCode::OK) {
             LOG(ERROR) << "Complete handler failed: " << error_code
                        << ", Key count: " << bucket_keys.size()
@@ -1935,6 +1946,16 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
         }
     }
 
+    {
+        SharedMutexLocker lock(&mutex_);
+        publishing_buckets_.erase(bucket_id);
+        auto it = buckets_.find(bucket_id);
+        if (it != buckets_.end()) {
+            lru_index_.emplace(
+                it->second->last_access_ns_.load(std::memory_order_relaxed),
+                bucket_id);
+        }
+    }
     return bucket_id;
 }
 
@@ -2854,6 +2875,7 @@ void BucketStorageBackend::RollbackCommittedBucket(
     {
         SharedMutexLocker lock(&mutex_);
 
+        publishing_buckets_.erase(bucket_id);
         auto bucket_it = buckets_.find(bucket_id);
         if (bucket_it == buckets_.end()) {
             LOG(WARNING) << "RollbackCommittedBucket: bucket " << bucket_id
@@ -2944,9 +2966,12 @@ BucketStorageBackend::SelectEvictionCandidate() {
     // Must be called with mutex_ held (exclusive).
     switch (bucket_backend_config_.eviction_policy) {
         case BucketEvictionPolicy::FIFO:
-            // buckets_ is ordered by bucket_id (monotonically increasing),
-            // so begin() is always the oldest bucket.
-            return buckets_.begin();
+            // Skip locally committed buckets until master publication finishes.
+            // At most offload_write_workers buckets can be publishing.
+            return std::find_if(
+                buckets_.begin(), buckets_.end(), [this](const auto& entry) {
+                    return publishing_buckets_.count(entry.first) == 0;
+                });
 
         case BucketEvictionPolicy::LRU:
             // Use lru_index_ (a std::set ordered by {last_access_ns_,

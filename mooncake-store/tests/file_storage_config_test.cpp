@@ -54,6 +54,7 @@ struct FileStorageEnvironment {
         "MOONCAKE_SCANMETA_ITERATOR_KEYS_LIMIT"};
     ScopedEnvVar total_keys_limit{"MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT"};
     ScopedEnvVar total_size_limit{"MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES"};
+    ScopedEnvVar write_workers{"MOONCAKE_OFFLOAD_WRITE_WORKERS"};
     ScopedEnvVar heartbeat_interval{
         "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS"};
     ScopedEnvVar client_buffer_gc_interval{
@@ -82,6 +83,7 @@ void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
     EXPECT_EQ(config.scanmeta_iterator_keys_limit, 20000);
     EXPECT_EQ(config.total_keys_limit, 10'000'000);
     EXPECT_EQ(config.total_size_limit, 2ULL * 1024 * 1024 * 1024 * 1024);
+    EXPECT_EQ(config.offload_write_workers, 1);
     EXPECT_EQ(config.heartbeat_interval_seconds, 10u);
     EXPECT_EQ(config.client_buffer_gc_interval_seconds, 1u);
     EXPECT_EQ(config.client_buffer_gc_ttl_ms, 5000u);
@@ -121,6 +123,32 @@ TEST_F(FileStorageConfigTest, DefaultValuesWhenNoEnvSet) {
     ExpectDefaultFileStorageConfig(config);
     EXPECT_EQ(bucket_backend_config.bucket_keys_limit, 500);
     EXPECT_EQ(bucket_backend_config.bucket_size_limit, 256 * 1024 * 1024);
+}
+
+TEST_F(FileStorageConfigTest, ConcurrentBucketWriters) {
+    env.storage_path.Set(data_path.c_str());
+    env.write_workers.Set("2");
+    auto config = FileStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.offload_write_workers, 2);
+    EXPECT_TRUE(config.Validate());
+    for (const auto backend :
+         {StorageBackendType::kFilePerKey, StorageBackendType::kOffsetAllocator,
+          StorageBackendType::kDistributed}) {
+        config.storage_backend_type = backend;
+        EXPECT_FALSE(config.Validate());
+        config.offload_write_workers = 1;
+        EXPECT_TRUE(config.Validate());
+        config.offload_write_workers = 2;
+    }
+    for (const auto* value : {"0", "-1"}) {
+        env.write_workers.Set(value);
+        EXPECT_FALSE(FileStorageConfig::FromEnvironment().Validate());
+    }
+    for (const auto* value : {"abc", "2147483648"}) {
+        env.write_workers.Set(value);
+        EXPECT_EQ(FileStorageConfig::FromEnvironment().offload_write_workers,
+                  1);
+    }
 }
 
 TEST_F(FileStorageConfigTest, ReadsValidValues) {

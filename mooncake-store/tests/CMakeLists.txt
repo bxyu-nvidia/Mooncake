@@ -340,3 +340,9 @@ foreach(
   ordered_oplog_writer_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
+
+# Bounded writer scheduling has no transport/runtime dependencies.
+add_executable(offload_workers_test offload_workers_test.cpp)
+target_include_directories(offload_workers_test PRIVATE ../include)
+target_link_libraries(offload_workers_test PRIVATE gtest gtest_main pthread)
+add_test(NAME offload_workers_test COMMAND offload_workers_test)

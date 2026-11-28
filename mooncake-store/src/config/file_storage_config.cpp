@@ -93,6 +93,10 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES,
                         config.total_size_limit);
 
+    config.offload_write_workers =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_WRITE_WORKERS,
+                        config.offload_write_workers);
+
     config.heartbeat_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS,
                         config.heartbeat_interval_seconds);
@@ -220,6 +224,15 @@ bool FileStorageConfig::Validate() const {
     if (pinned_restore_arena_size < 0) {
         LOG(ERROR) << "FileStorageConfig: pinned_restore_arena_size must be "
                       "non-negative";
+        return false;
+    }
+    if (offload_write_workers <= 0) {
+        LOG(ERROR) << "FileStorageConfig: offload_write_workers must > 0";
+        return false;
+    }
+    if (offload_write_workers > 1 &&
+        (storage_backend_type != StorageBackendType::kBucket || enable_dfs)) {
+        LOG(ERROR) << "Concurrent offload writers require the bucket backend";
         return false;
     }
     if (heartbeat_interval_seconds <= 0) {

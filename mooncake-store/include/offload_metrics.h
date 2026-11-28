@@ -37,15 +37,16 @@ class OffloadMetrics {
                                 X(offload_received_bytes)                      \
                                     X(offload_write_pwritev_bytes)             \
                                         X(offload_write_metadata_bytes)
-#define OFFLOAD_GAUGES(X)                                                 \
-    X(disk_logical_bytes)                                                 \
-    X(disk_quota_bytes) X(disk_high_watermark_bytes)                      \
-        X(disk_low_watermark_bytes) X(disk_above_low_bytes)               \
-            X(eviction_before_bytes) X(eviction_after_bytes)              \
-                X(read_buffer_capacity_bytes) X(read_buffer_in_use_bytes) \
-                    X(read_buffer_batches) X(read_buffer_peak_bytes)      \
-                        X(offload_batch_remaining_bytes)                  \
-                            X(offload_batch_remaining_objects)
+#define OFFLOAD_GAUGES(X)                                                      \
+    X(disk_logical_bytes)                                                      \
+    X(disk_quota_bytes)                                                        \
+    X(disk_high_watermark_bytes) X(disk_low_watermark_bytes)                   \
+        X(disk_above_low_bytes) X(eviction_before_bytes)                       \
+            X(eviction_after_bytes) X(read_buffer_capacity_bytes)              \
+                X(read_buffer_in_use_bytes) X(read_buffer_batches)             \
+                    X(read_buffer_peak_bytes) X(offload_batch_remaining_bytes) \
+                        X(offload_batch_remaining_objects)                     \
+                            X(offload_write_workers) X(offload_active_writers)
 #define OFFLOAD_PHASES(X)                                                   \
     X(eviction_trigger_delay)                                               \
     X(eviction_pass)                                                        \

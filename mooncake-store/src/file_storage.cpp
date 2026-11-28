@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "aligned_client_buffer.h"
+#include "offload_workers.h"
 #include "storage_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "client_metric.h"
@@ -88,6 +89,12 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 
     storage_backend_ = create_storage_backend_result.value();
     storage_backend_->offload_metrics_ = offload_metrics_;
+    if (offload_metrics_) {
+        offload_metrics_->Set(OffloadMetrics::Gauge::offload_write_workers,
+                              config_.offload_write_workers);
+    }
+    LOG(INFO) << "Offload bucket write workers: "
+              << config_.offload_write_workers;
     if (ssd_metric_)
         ssd_metric_->system.SetStoragePath(config_.storage_filepath);
     if (offload_metrics_)
@@ -358,6 +365,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         task_by_storage_key.emplace(storage_key, task);
     }
 
+    std::optional<ErrorCode> abort_error;
     std::vector<std::vector<std::string>> buckets_keys;
     if (auto bucket_backend =
             std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_)) {
@@ -366,7 +374,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         if (!allocate_res) {
             LOG(ERROR) << "AllocateOffloadingBuckets failed with error: "
                        << allocate_res.error();
-            return allocate_res;
+            abort_error = allocate_res.error();
+            buckets_keys.clear();
         }
     } else {
         std::vector<std::string> keys;
@@ -377,8 +386,13 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         buckets_keys.emplace_back(std::move(keys));
     }
 
+    std::mutex result_mutex;
+    std::unordered_map<std::string, bool> acknowledged;
+    for (const auto& [key, task] : task_by_storage_key) {
+        acknowledged.emplace(key, false);
+    }
     auto complete_handler =
-        [this, &task_by_storage_key](
+        [this, &task_by_storage_key, &acknowledged, &result_mutex](
             const std::vector<std::string>& keys,
             std::vector<StorageObjectMetadata>& metadatas) -> ErrorCode {
         VLOG(1) << "Success to store objects, keys count: " << keys.size();
@@ -403,23 +417,35 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                        << result.error() << " keys count: " << keys.size();
             return result.error();
         }
+        {
+            std::lock_guard<std::mutex> lock(result_mutex);
+            for (const auto& key : keys) acknowledged.at(key) = true;
+        }
         return ErrorCode::OK;
     };
 
-    // Collect keys drained from master queue but not actually offloaded.
-    // Report them back with data_size=-1 sentinel so the master can clean up
-    // orphaned offloading_tasks and release source replica refcounts.
-    std::vector<OffloadTaskItem> failed_tasks;
-    std::unordered_set<std::string> all_bucket_keys;
-    // Set when a whole-cycle error aborts the bucket loop early. We still fall
-    // through to the NACK flush below before returning it, so no drained key is
-    // left waiting on the TTL reaper.
-    std::optional<ErrorCode> abort_error;
-
-    for (const auto& keys : buckets_keys) {
-        // Keep cleanup moving before and during a potentially multi-minute
-        // offload batch. Each call does at most one bounded eviction pass.
-        RunDiskWatermarkEviction();
+    // Keep only a bounded number of bucket payloads active. A hard failure
+    // stops dispatch; already active buckets finish and ACK independently.
+    std::mutex eviction_mutex;
+    auto write_bucket = [&](size_t index) -> bool {
+        const auto& keys = buckets_keys[index];
+        if (offload_metrics_) {
+            offload_metrics_->AddGauge(
+                OffloadMetrics::Gauge::offload_active_writers, 1);
+        }
+        struct ActiveWriter {
+            OffloadMetrics* metrics;
+            ~ActiveWriter() {
+                if (metrics)
+                    metrics->AddGauge(
+                        OffloadMetrics::Gauge::offload_active_writers, -1);
+            }
+        } active_writer{offload_metrics_.get()};
+        {
+            // Serialize proactive passes without serializing staging or writes.
+            std::lock_guard<std::mutex> lock(eviction_mutex);
+            RunDiskWatermarkEviction();
+        }
         int64_t bucket_bytes = 0;
         int64_t bucket_objects = 0;
         for (const auto& key : keys) {
@@ -444,7 +470,6 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         } bucket_progress{offload_metrics_.get(), bucket_bytes, bucket_objects};
         OffloadTimer staging_timer(offload_metrics_.get(),
                                    OffloadMetrics::Phase::offload_staging);
-        for (const auto& k : keys) all_bucket_keys.insert(k);
         std::unordered_map<std::string, std::vector<Slice>> batch_object;
         std::unordered_map<std::string, std::vector<std::string>>
             storage_keys_by_tenant;
@@ -473,20 +498,22 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 auto it = user_batch_object.find(task.key);
                 if (it != user_batch_object.end()) {
                     batch_object.emplace(storage_key, std::move(it->second));
-                } else {
-                    failed_tasks.push_back(task);
                 }
             }
         }
-        if (batch_object.empty()) {
-            continue;
-        }
+        if (batch_object.empty()) return true;
 
         // D2H staging: replace device slices with host memory slices
         // so that storage_backend (ConcatSlicesToString / BuildBucket /
         // WriteBucket) always receives host pointers.
         std::unordered_map<std::string, std::vector<Slice>> host_batch_object;
-        std::vector<PinnedBufferPool::Buffer> staging_bufs;
+        struct StagingBuffers {
+            PinnedBufferPool* pool;
+            std::vector<PinnedBufferPool::Buffer> buffers;
+            ~StagingBuffers() {
+                for (auto& buffer : buffers) pool->Release(std::move(buffer));
+            }
+        } staging{pinned_buffer_pool_.get(), {}};
         auto runtime_accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
 
@@ -499,17 +526,16 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                     runtime_accelerator.FindDeviceForPointer(slice.ptr, &info);
                 if (device) {
                     device->SetContext(info.device_id);
-                    auto buf = pinned_buffer_pool_->Acquire(slice.size);
+                    staging.buffers.push_back(
+                        pinned_buffer_pool_->Acquire(slice.size));
+                    const auto& buf = staging.buffers.back();
                     if (!device->Copy(buf.data, slice.ptr, slice.size,
                                       device::CopyDirection::kDeviceToHost)) {
                         LOG(ERROR) << "D2H staging failed for key: " << obj_key;
-                        pinned_buffer_pool_->Release(std::move(buf));
                         obj_success = false;
-                        failed_tasks.push_back(task_by_storage_key.at(obj_key));
                         break;
                     }
                     host_slices.emplace_back(Slice{buf.data, slice.size});
-                    staging_bufs.push_back(std::move(buf));
                 } else {
                     host_slices.push_back(slice);
                 }
@@ -519,20 +545,8 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
         }
 
-        // If every object in this bucket failed D2H staging, host_batch_object
-        // is empty (those keys are already in failed_tasks). Skip BatchOffload,
-        // which rejects an empty map as INVALID_KEY and would otherwise trip
-        // the whole-cycle abort below for a bucket that has nothing left to
-        // persist. staging_bufs can still be non-empty here (an object whose
-        // first slices copied fine but a later one failed), so hand those
-        // buffers back before continuing: the release loop after BatchOffload
-        // is unreachable on this path.
-        if (host_batch_object.empty()) {
-            for (auto& buf : staging_bufs) {
-                pinned_buffer_pool_->Release(std::move(buf));
-            }
-            continue;
-        }
+        // Failed/missing objects are NACKed after all active writes settle.
+        if (host_batch_object.empty()) return true;
 
         staging_timer.Stop();
         auto offload_start = std::chrono::steady_clock::now();
@@ -567,45 +581,38 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 return NotifyEvictedDiskReplicas(evicted_keys);
             });
 
-        // Release staging buffers back to pool.
-        for (auto& buf : staging_bufs) {
-            pinned_buffer_pool_->Release(std::move(buf));
-        }
         if (!offload_res) {
             LOG(ERROR) << "Failed to store objects with error: "
                        << offload_res.error();
-            // This bucket did not persist, so report its keys back to the
-            // master as failed regardless of whether we continue or abort.
-            // Doing it here (rather than only on the soft path) keeps their
-            // offloading tasks and source-replica refcounts from leaking until
-            // the put_start_release_timeout_sec_ TTL reaper fires.
-            for (const auto& [key, _] : host_batch_object) {
-                failed_tasks.push_back(task_by_storage_key.at(key));
-            }
             if (offload_res.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
                 // Disk is over the key-count limit: stop offloading entirely.
                 MutexLocker locker(&offloading_mutex_);
                 enable_offloading_ = false;
             }
             if (!IsPerBucketSoftOffloadError(offload_res.error())) {
-                // Whole-cycle error (KEYS_ULTRA_LIMIT or any hard failure):
-                // stop processing further buckets, but fall through to the NACK
-                // flush below so every drained key is released. Unvisited
-                // buckets are not yet in all_bucket_keys, so the sweep NACKs
-                // them too; this bucket's keys were just pushed above.
-                abort_error = offload_res.error();
-                break;
+                std::lock_guard<std::mutex> lock(result_mutex);
+                if (!abort_error) abort_error = offload_res.error();
+                return false;
             }
-            // Soft per-bucket error: keep processing the remaining buckets.
         }
+        return true;
+    };
+    try {
+        RunOffloadWorkers(buckets_keys.size(), config_.offload_write_workers,
+                          write_bucket);
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Offload writer failed: " << error.what();
+        abort_error = ErrorCode::INTERNAL_ERROR;
+    } catch (...) {
+        LOG(ERROR) << "Offload writer failed with unknown exception";
+        abort_error = ErrorCode::INTERNAL_ERROR;
     }
 
-    // Keys skipped by GroupOffloadingKeysByBucket don't appear in any bucket,
-    // so they never reach BatchOffload or complete_handler.
-    for (const auto& [storage_key, task] : task_by_storage_key) {
-        if (all_bucket_keys.find(storage_key) == all_bucket_keys.end()) {
-            failed_tasks.push_back(task);
-        }
+    // Workers have joined and released their buffers. NACK each missing,
+    // failed, or undispatched task exactly once; never NACK a successful ACK.
+    std::vector<OffloadTaskItem> failed_tasks;
+    for (const auto& [key, task] : task_by_storage_key) {
+        if (!acknowledged.at(key)) failed_tasks.push_back(task);
     }
 
     if (!failed_tasks.empty()) {

@@ -62,6 +62,7 @@ class FileStorageTest : public ::testing::Test {
         UnsetEnv("MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES");
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES");
+        UnsetEnv("MOONCAKE_OFFLOAD_WRITE_WORKERS");
         UnsetEnv("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS");
@@ -620,6 +621,7 @@ TEST_F(FileStorageTest, WatermarkEvictionRunsBeforeEveryOffloadBucket) {
                                  std::nullopt, master.master_address());
     ASSERT_TRUE(client);
     FileStorageConfig config;
+    config.offload_write_workers = 2;
     config.storage_filepath = data_path;
     config.local_buffer_size = 64 * 1024;
     config.enable_disk_watermark_eviction = true;
