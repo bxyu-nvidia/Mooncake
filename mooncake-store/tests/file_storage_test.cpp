@@ -63,6 +63,7 @@ class FileStorageTest : public ::testing::Test {
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES");
         UnsetEnv("MOONCAKE_OFFLOAD_WRITE_WORKERS");
+        UnsetEnv("MOONCAKE_OFFLOAD_WRITE_IO_MODE");
         UnsetEnv("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS");
@@ -608,7 +609,8 @@ TEST_F(FileStorageTest, WatermarkEvictionHonorsDisableDrainAndResync) {
     EXPECT_EQ(backend->passes.size(), 1);
 }
 
-TEST_F(FileStorageTest, WatermarkEvictionRunsBeforeEveryOffloadBucket) {
+TEST_F(FileStorageTest,
+       WatermarkEvictionRunsBeforeFullAndPartialOffloadBuckets) {
     const auto master_root = fs::path(data_path) / "master";
     fs::create_directories(master_root);
     testing::InProcMaster master;
@@ -626,7 +628,7 @@ TEST_F(FileStorageTest, WatermarkEvictionRunsBeforeEveryOffloadBucket) {
     config.local_buffer_size = 64 * 1024;
     config.enable_disk_watermark_eviction = true;
     BucketBackendConfig buckets;
-    buckets.bucket_keys_limit = 1;
+    buckets.bucket_keys_limit = 2;
     FileStorage storage(config, client.value(), addr);
     auto backend = std::make_shared<WatermarkRecordingBackend>(config, buckets);
     SetBackend(storage, backend);
@@ -634,8 +636,10 @@ TEST_F(FileStorageTest, WatermarkEvictionRunsBeforeEveryOffloadBucket) {
     // grouping: cleanup must run before each bucket, not only after writes.
     ASSERT_TRUE(OffloadObjects(
         storage, {{.tenant_id = "default", .key = "first", .size = 8},
-                  {.tenant_id = "default", .key = "second", .size = 8}}));
+                  {.tenant_id = "default", .key = "second", .size = 8},
+                  {.tenant_id = "default", .key = "tail", .size = 8}}));
     EXPECT_EQ(backend->passes.size(), 2);
+    EXPECT_EQ(backend->UngroupedOffloadingObjectsSize(), 0);
 }
 
 TEST_F(FileStorageTest, HeartbeatRunsDiskWatermarkEvictionWithoutOffloadWork) {

@@ -356,6 +356,7 @@ struct FileStorageConfig {
 
     // Concurrent bucket jobs, including staging, writing, and master ACK.
     int32_t offload_write_workers = 1;
+    BucketWriteMode bucket_write_mode = BucketWriteMode::Buffered;
 
     // Interval between heartbeats sent to the control plane (in seconds)
     uint32_t heartbeat_interval_seconds = 10;
@@ -987,7 +988,8 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> AllocateOffloadingBuckets(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
-        std::vector<std::vector<std::string>>& buckets_keys);
+        std::vector<std::vector<std::string>>& buckets_keys,
+        bool flush_partial = false);
 
     void ClearUngroupedOffloadingObjects();
 
@@ -1071,11 +1073,12 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<std::string, ErrorCode> GetBucketDataPath(int64_t bucket_id);
 
     tl::expected<std::unique_ptr<StorageFile>, ErrorCode> OpenFile(
-        const std::string& path, FileMode mode) const;
+        const std::string& path, FileMode mode, bool bucket_data = false) const;
 
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
-        std::vector<std::vector<std::string>>& buckets_keys);
+        std::vector<std::vector<std::string>>& buckets_keys,
+        bool flush_partial);
 
     tl::expected<void, ErrorCode> HandleNext(
         const std::function<

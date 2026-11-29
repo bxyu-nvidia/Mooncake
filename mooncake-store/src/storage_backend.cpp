@@ -1,5 +1,6 @@
 #include "serializer.h"
 #include "storage_backend.h"
+#include "bucket_write_file.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -2524,8 +2525,9 @@ BucketStorageBackend::GetStoreMetadata() {
 
 tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
     const std::unordered_map<std::string, int64_t>& offloading_objects,
-    std::vector<std::vector<std::string>>& buckets_keys) {
-    return GroupOffloadingKeysByBucket(offloading_objects, buckets_keys);
+    std::vector<std::vector<std::string>>& buckets_keys, bool flush_partial) {
+    return GroupOffloadingKeysByBucket(offloading_objects, buckets_keys,
+                                       flush_partial);
 }
 
 void BucketStorageBackend::ClearUngroupedOffloadingObjects() {
@@ -2540,7 +2542,7 @@ size_t BucketStorageBackend::UngroupedOffloadingObjectsSize() const {
 
 tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
     const std::unordered_map<std::string, int64_t>& offloading_objects,
-    std::vector<std::vector<std::string>>& buckets_keys) {
+    std::vector<std::vector<std::string>>& buckets_keys, bool flush_partial) {
     MutexLocker offloading_locker(&offloading_mutex_);
     if (offloading_objects.empty()) {
         return {};
@@ -2578,6 +2580,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
         while (static_cast<int64_t>(bucket_keys.size()) <
                bucket_backend_config_.bucket_keys_limit) {
             if (it == offloading_objects.cend()) {
+                if (flush_partial) {
+                    if (!bucket_keys.empty()) {
+                        buckets_keys.emplace_back(std::move(bucket_keys));
+                    }
+                    return {};
+                }
                 for (const auto& bucket_object : bucket_objects) {
                     ungrouped_offloading_objects.emplace(bucket_object.first,
                                                          bucket_object.second);
@@ -2686,7 +2694,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     auto bucket_data_path = bucket_data_path_res.value();
     OffloadTimer open_timer(offload_metrics_.get(),
                             OffloadMetrics::Phase::offload_write_open);
-    auto open_file_result = OpenFile(bucket_data_path, FileMode::Write);
+    auto open_file_result = OpenFile(bucket_data_path, FileMode::Write, true);
     open_timer.Stop();
     if (!open_file_result) {
         LOG(ERROR) << "Failed to open file for bucket writing: "
@@ -3786,7 +3794,17 @@ BucketStorageBackend::GetBucketMetadataPath(int64_t bucket_id) {
 }
 
 tl::expected<std::unique_ptr<StorageFile>, ErrorCode>
-BucketStorageBackend::OpenFile(const std::string& path, FileMode mode) const {
+BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
+                               bool bucket_data) const {
+    const auto write_mode = file_storage_config_.bucket_write_mode;
+    if (mode == FileMode::Write && bucket_data &&
+        write_mode != BucketWriteMode::Buffered) {
+        int flags = O_CLOEXEC | O_WRONLY | O_CREAT | O_TRUNC;
+        if (write_mode != BucketWriteMode::Packed) flags |= O_DIRECT;
+        int fd = open(path.c_str(), flags, 0644);
+        if (fd < 0) return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+        return std::make_unique<BucketWriteFile>(path, fd, write_mode);
+    }
     int flags = O_CLOEXEC;
     int access_mode = 0;
     switch (mode) {

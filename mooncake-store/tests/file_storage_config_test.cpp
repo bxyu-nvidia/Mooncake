@@ -55,6 +55,7 @@ struct FileStorageEnvironment {
     ScopedEnvVar total_keys_limit{"MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT"};
     ScopedEnvVar total_size_limit{"MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES"};
     ScopedEnvVar write_workers{"MOONCAKE_OFFLOAD_WRITE_WORKERS"};
+    ScopedEnvVar write_io_mode{"MOONCAKE_OFFLOAD_WRITE_IO_MODE"};
     ScopedEnvVar heartbeat_interval{
         "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS"};
     ScopedEnvVar client_buffer_gc_interval{
@@ -149,6 +150,19 @@ TEST_F(FileStorageConfigTest, ConcurrentBucketWriters) {
         EXPECT_EQ(FileStorageConfig::FromEnvironment().offload_write_workers,
                   1);
     }
+}
+
+TEST_F(FileStorageConfigTest, WriteModeRejectsUnknownValuesAndOtherBackends) {
+    ScopedEnvVar mode("MOONCAKE_OFFLOAD_WRITE_IO_MODE");
+    mode.Set("direct");
+    auto config = FileStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.bucket_write_mode, BucketWriteMode::Direct);
+    config.storage_filepath = "/tmp";
+    EXPECT_TRUE(config.Validate());
+    config.storage_backend_type = StorageBackendType::kFilePerKey;
+    EXPECT_FALSE(config.Validate());
+    mode.Set("typo");
+    EXPECT_THROW(FileStorageConfig::FromEnvironment(), std::invalid_argument);
 }
 
 TEST_F(FileStorageConfigTest, ReadsValidValues) {
