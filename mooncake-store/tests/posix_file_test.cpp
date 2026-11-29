@@ -10,8 +10,68 @@
 #include <vector>
 #include "file_interface.h"
 #include "../src/uring_submit.h"
+#include "../src/bucket_write_file.h"
+#include <filesystem>
+#include <thread>
 
 namespace mooncake {
+
+class BucketWriteFileTest : public ::testing::TestWithParam<BucketWriteMode> {};
+
+TEST_P(BucketWriteFileTest, ConcurrentOddSizedBucketsKeepExactContents) {
+    char path[] = "/tmp/mooncake-bucket-write-test-XXXXXX";
+    ASSERT_NE(mkdtemp(path), nullptr);
+    std::vector<std::thread> writers;
+    for (int worker = 0; worker < 2; ++worker) {
+        writers.emplace_back([&, worker] {
+            for (int iteration = 0; iteration < 4; ++iteration) {
+                std::string name = std::string(path) + "/" +
+                                   std::to_string(worker) + "-" +
+                                   std::to_string(iteration) + ".bucket";
+                std::string key = "unaligned-key-" + std::to_string(worker);
+                std::string data(4 * 1024 * 1024 + iteration * 17 + 1,
+                                 'a' + worker + iteration);
+                std::string tail = "another-key";
+                std::string expected = key + data + tail;
+                std::array<iovec, 3> iovs{{{key.data(), key.size()},
+                                           {data.data(), data.size()},
+                                           {tail.data(), tail.size()}}};
+                int flags = O_WRONLY | O_CREAT | O_EXCL;
+                if (GetParam() != BucketWriteMode::Packed) flags |= O_DIRECT;
+                int fd = open(name.c_str(), flags, 0600);
+                ASSERT_GE(fd, 0);
+                {
+                    BucketWriteFile file(name, fd, GetParam());
+                    auto written =
+                        file.vector_write(iovs.data(), iovs.size(), 0);
+                    ASSERT_TRUE(written);
+                    EXPECT_EQ(*written, expected.size());
+                    EXPECT_EQ(std::filesystem::file_size(name),
+                              expected.size());
+                }
+                fd = open(name.c_str(), O_RDONLY);
+                ASSERT_GE(fd, 0);
+                std::string actual(expected.size() + 1, '\0');
+                ssize_t got = read(fd, actual.data(), actual.size());
+                close(fd);
+                ASSERT_EQ(got, static_cast<ssize_t>(expected.size()));
+                actual.resize(got);
+                EXPECT_EQ(actual, expected);
+            }
+        });
+    }
+    for (auto& writer : writers) writer.join();
+    std::filesystem::remove_all(path);
+}
+
+INSTANTIATE_TEST_SUITE_P(WriteModes, BucketWriteFileTest,
+                         ::testing::Values(BucketWriteMode::Packed,
+                                           BucketWriteMode::Direct
+#ifdef USE_URING
+                                           ,
+                                           BucketWriteMode::Uring
+#endif
+                                           ));
 
 class PosixFileTest : public ::testing::Test {
    protected:

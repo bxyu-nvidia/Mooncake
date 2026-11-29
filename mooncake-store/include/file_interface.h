@@ -162,6 +162,8 @@ class StorageFile {
     std::atomic<bool> is_locked_{false};
 };
 
+enum class BucketWriteMode { Buffered, Packed, Direct, Uring };
+
 class PosixFile : public StorageFile {
    public:
     PosixFile(const std::string &filename, int fd);

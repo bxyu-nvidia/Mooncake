@@ -24,6 +24,28 @@ void SetEnv(const std::string& key, const std::string& value) {
 
 void UnsetEnv(const std::string& key) { unsetenv(key.c_str()); }
 
+class WatermarkRecordingBackend : public BucketStorageBackend {
+   public:
+    WatermarkRecordingBackend(const FileStorageConfig& config,
+                              const BucketBackendConfig& buckets)
+        : BucketStorageBackend(config, buckets) {}
+
+    tl::expected<std::vector<std::string>, ErrorCode> EvictAboveDiskWatermark(
+        double, double, EvictionHandler) override {
+        passes.push_back(std::chrono::steady_clock::now());
+        return std::vector<std::string>{};
+    }
+
+    std::optional<std::chrono::milliseconds> DiskWatermarkEvictionRetryDelay()
+        const override {
+        if (passes.size() >= pending_passes) return std::nullopt;
+        return std::chrono::milliseconds(0);
+    }
+
+    std::vector<std::chrono::steady_clock::time_point> passes;
+    size_t pending_passes = 0;
+};
+
 class FileStorageTest : public ::testing::Test {
    protected:
     std::string data_path;
@@ -40,6 +62,8 @@ class FileStorageTest : public ::testing::Test {
         UnsetEnv("MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES");
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES");
+        UnsetEnv("MOONCAKE_OFFLOAD_WRITE_WORKERS");
+        UnsetEnv("MOONCAKE_OFFLOAD_WRITE_IO_MODE");
         UnsetEnv("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS");
         UnsetEnv("MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS");
@@ -135,6 +159,29 @@ class FileStorageTest : public ::testing::Test {
     static tl::expected<void, ErrorCode> FileStorageHeartbeat(
         FileStorage& fileStorage) {
         return fileStorage.Heartbeat();
+    }
+
+    static void SetBackend(FileStorage& storage,
+                           std::shared_ptr<StorageBackendInterface> backend) {
+        storage.storage_backend_ = std::move(backend);
+    }
+
+    static void WaitForNextHeartbeat(FileStorage& storage) {
+        storage.heartbeat_running_.store(true);
+        storage.WaitForNextHeartbeat();
+        storage.heartbeat_running_.store(false);
+    }
+
+    static tl::expected<void, ErrorCode> OffloadObjects(
+        FileStorage& storage, const std::vector<OffloadTaskItem>& tasks) {
+        return storage.OffloadObjects(tasks);
+    }
+
+    static void RunEvictionWithGates(FileStorage& storage, bool draining,
+                                     bool resync) {
+        storage.draining_.store(draining);
+        storage.metadata_resync_pending_.store(resync);
+        storage.RunDiskWatermarkEviction();
     }
 
     // Drives the drain-vs-heartbeat interleaving deterministically: a
@@ -330,7 +377,9 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
     file_storage_config.storage_filepath = data_path;
     file_storage_config.local_buffer_size = 64 * 1024;
     file_storage_config.use_uring = false;
-    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    SsdMetric ssd_metrics;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003",
+                            &ssd_metrics);
 
     std::vector<std::string> keys;
     std::vector<int64_t> sizes;
@@ -348,6 +397,131 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
     for (const auto& handle : allocate_result.value()->handles) {
         EXPECT_EQ(handle.size(), 4 * 1024);
     }
+    EXPECT_EQ(ssd_metrics.offload->Get(
+                  OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+              64 * 1024);
+    auto failed = FileStorageAllocateBatch(fileStorage, {"overflow"}, {1});
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(ssd_metrics.offload->Get(
+                  OffloadMetrics::Counter::read_buffer_admission_rejections),
+              1);
+    EXPECT_EQ(ssd_metrics.offload->Get(
+                  OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+              64 * 1024);
+    allocate_result.value().reset();
+    EXPECT_EQ(ssd_metrics.offload->Get(
+                  OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+              0);
+    EXPECT_EQ(
+        ssd_metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_batches),
+        0);
+    auto partial = FileStorageAllocateBatch(fileStorage, {"first", "second"},
+                                            {40 * 1024, 40 * 1024});
+    EXPECT_FALSE(partial);
+    EXPECT_EQ(ssd_metrics.offload->Get(
+                  OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+              0);
+}
+
+TEST_F(FileStorageTest, RestoreAdmissionAccountsForRoundingAndReleasesCredits) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 32 * 1024;
+    config.use_uring = false;
+    SsdMetric metrics;
+    FileStorage storage(config, nullptr, "localhost:9003", &metrics);
+
+    // Payloads fit in 32 KiB; allocator-rounded charges (18 + 15 KiB) do not.
+    auto impossible =
+        FileStorageAllocateBatch(storage, {"a", "b"}, {17000, 15000});
+    ASSERT_FALSE(impossible);
+    EXPECT_EQ(impossible.error(), ErrorCode::INVALID_PARAMS);
+    auto first = FileStorageAllocateBatch(storage, {"a"}, {17000});
+    ASSERT_TRUE(first);
+    auto rejected = FileStorageAllocateBatch(storage, {"b"}, {15000});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::BUFFER_OVERFLOW);
+    EXPECT_EQ(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+        18432);
+    first.value().reset();
+    auto next = FileStorageAllocateBatch(storage, {"b"}, {15000});
+    ASSERT_TRUE(next);
+    next.value().reset();
+    EXPECT_EQ(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+        0);
+    EXPECT_EQ(metrics.offload->Get(
+                  OffloadMetrics::Counter::read_buffer_allocation_failures),
+              0);
+}
+
+TEST_F(FileStorageTest,
+       ConcurrentRestoreAdmissionDoesNotPartiallyAllocateBatches) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.use_uring = true;
+    SsdMetric metrics;
+    FileStorage storage(config, nullptr, "localhost:9003", &metrics);
+    std::atomic<int> completed{0};
+    std::atomic<int> errors{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 32; ++i) {
+        readers.emplace_back([&] {
+            for (int iteration = 0; iteration < 20; ++iteration) {
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (true) {
+                    // Each batch requires 48 KiB after DirectIO padding.
+                    auto batch = FileStorageAllocateBatch(storage, {"a", "b"},
+                                                          {16384, 16384});
+                    if (batch) {
+                        std::this_thread::sleep_for(
+                            std::chrono::microseconds(100));
+                        ++completed;
+                        break;
+                    }
+                    if (batch.error() != ErrorCode::BUFFER_OVERFLOW ||
+                        std::chrono::steady_clock::now() >= deadline) {
+                        ++errors;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+            }
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    EXPECT_EQ(completed.load(), 640);
+    EXPECT_EQ(errors.load(), 0);
+    EXPECT_GT(metrics.offload->Get(
+                  OffloadMetrics::Counter::read_buffer_admission_rejections),
+              0);
+    EXPECT_EQ(metrics.offload->Get(
+                  OffloadMetrics::Counter::read_buffer_allocation_failures),
+              0);
+    EXPECT_LE(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_peak_bytes),
+        config.local_buffer_size);
+    EXPECT_EQ(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+        0);
+}
+
+TEST_F(FileStorageTest, FailedDiskReadReleasesRestoreAdmission) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.use_uring = false;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    for (int i = 0; i < 3; ++i) {
+        auto missing = storage.BatchGet({"missing"}, {64 * 1024});
+        ASSERT_FALSE(missing);
+        EXPECT_NE(missing.error(), ErrorCode::BUFFER_OVERFLOW);
+    }
+    auto fits = FileStorageAllocateBatch(storage, {"a"}, {64 * 1024});
+    EXPECT_TRUE(fits);
 }
 
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_keys_limit) {
@@ -496,6 +670,77 @@ TEST_F(FileStorageTest, ReadBucketBackendValues) {
     const auto config = BucketBackendConfig::FromEnvironment();
     EXPECT_EQ(config.bucket_keys_limit, 1000);
     EXPECT_EQ(config.bucket_size_limit, 512 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, WatermarkPassesContinueBetweenHeartbeats) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.heartbeat_interval_seconds = 1;
+    config.enable_disk_watermark_eviction = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto backend = std::make_shared<WatermarkRecordingBackend>(
+        config, BucketBackendConfig{});
+    backend->pending_passes = 2;
+    SetBackend(storage, backend);
+    WaitForNextHeartbeat(storage);
+    ASSERT_EQ(backend->passes.size(), 2);
+    EXPECT_GE(backend->passes[1] - backend->passes[0],
+              std::chrono::milliseconds(10));
+    // Completing the cycle stops further passes in the same wait interval.
+    EXPECT_FALSE(backend->DiskWatermarkEvictionRetryDelay());
+}
+
+TEST_F(FileStorageTest, WatermarkEvictionHonorsDisableDrainAndResync) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.enable_disk_watermark_eviction = false;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto backend = std::make_shared<WatermarkRecordingBackend>(
+        config, BucketBackendConfig{});
+    SetBackend(storage, backend);
+    RunEvictionWithGates(storage, false, false);
+    EXPECT_TRUE(backend->passes.empty());
+    storage.config_.enable_disk_watermark_eviction = true;
+    RunEvictionWithGates(storage, true, false);
+    RunEvictionWithGates(storage, false, true);
+    EXPECT_TRUE(backend->passes.empty());
+    RunEvictionWithGates(storage, false, false);
+    EXPECT_EQ(backend->passes.size(), 1);
+}
+
+TEST_F(FileStorageTest,
+       WatermarkEvictionRunsBeforeFullAndPartialOffloadBuckets) {
+    const auto master_root = fs::path(data_path) / "master";
+    fs::create_directories(master_root);
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                 .set_enable_offload(true)
+                                 .set_root_fs_dir(master_root.string())
+                                 .build()));
+    const auto addr = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    auto client = Client::Create(addr, master.metadata_url(), "tcp",
+                                 std::nullopt, master.master_address());
+    ASSERT_TRUE(client);
+    FileStorageConfig config;
+    config.offload_write_workers = 2;
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.enable_disk_watermark_eviction = true;
+    BucketBackendConfig buckets;
+    buckets.bucket_keys_limit = 2;
+    FileStorage storage(config, client.value(), addr);
+    auto backend = std::make_shared<WatermarkRecordingBackend>(config, buckets);
+    SetBackend(storage, backend);
+    // Missing source objects exercise the early-continue path as well as
+    // grouping: cleanup must run before each bucket, not only after writes.
+    ASSERT_TRUE(OffloadObjects(
+        storage, {{.tenant_id = "default", .key = "first", .size = 8},
+                  {.tenant_id = "default", .key = "second", .size = 8},
+                  {.tenant_id = "default", .key = "tail", .size = 8}}));
+    EXPECT_EQ(backend->passes.size(), 2);
+    EXPECT_EQ(backend->UngroupedOffloadingObjectsSize(), 0);
 }
 
 TEST_F(FileStorageTest, HeartbeatRunsDiskWatermarkEvictionWithoutOffloadWork) {

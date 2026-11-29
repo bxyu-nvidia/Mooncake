@@ -93,6 +93,24 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES,
                         config.total_size_limit);
 
+    const auto write_mode = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_WRITE_IO_MODE, std::string{"buffered"});
+    if (write_mode == "buffered") {
+        config.bucket_write_mode = BucketWriteMode::Buffered;
+    } else if (write_mode == "packed") {
+        config.bucket_write_mode = BucketWriteMode::Packed;
+    } else if (write_mode == "direct") {
+        config.bucket_write_mode = BucketWriteMode::Direct;
+    } else if (write_mode == "uring") {
+        config.bucket_write_mode = BucketWriteMode::Uring;
+    } else {
+        throw std::invalid_argument("Invalid MOONCAKE_OFFLOAD_WRITE_IO_MODE");
+    }
+
+    config.offload_write_workers =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_WRITE_WORKERS,
+                        config.offload_write_workers);
+
     config.heartbeat_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS,
                         config.heartbeat_interval_seconds);
@@ -220,6 +238,26 @@ bool FileStorageConfig::Validate() const {
     if (pinned_restore_arena_size < 0) {
         LOG(ERROR) << "FileStorageConfig: pinned_restore_arena_size must be "
                       "non-negative";
+        return false;
+    }
+    if (bucket_write_mode != BucketWriteMode::Buffered &&
+        (storage_backend_type != StorageBackendType::kBucket || enable_dfs)) {
+        LOG(ERROR) << "Alternative write I/O requires the bucket backend";
+        return false;
+    }
+#ifndef USE_URING
+    if (bucket_write_mode == BucketWriteMode::Uring) {
+        LOG(ERROR) << "io_uring writes require a liburing-enabled build";
+        return false;
+    }
+#endif
+    if (offload_write_workers <= 0) {
+        LOG(ERROR) << "FileStorageConfig: offload_write_workers must > 0";
+        return false;
+    }
+    if (offload_write_workers > 1 &&
+        (storage_backend_type != StorageBackendType::kBucket || enable_dfs)) {
+        LOG(ERROR) << "Concurrent offload writers require the bucket backend";
         return false;
     }
     if (heartbeat_interval_seconds <= 0) {
