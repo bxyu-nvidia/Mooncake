@@ -101,6 +101,8 @@ class FileStorage {
         std::chrono::steady_clock::time_point lease_timeout;
         std::vector<uint64_t> pointers;
         uint64_t total_size;
+        std::shared_ptr<std::atomic<size_t>> admission_bytes;
+        size_t reserved_bytes = 0;
 
         AllocatedBatch() : batch_id(0), total_size(0) {}
         AllocatedBatch(AllocatedBatch&&) = delete;
@@ -122,6 +124,10 @@ class FileStorage {
                                   -1);
                 metrics->Observe(OffloadMetrics::Phase::read_buffer_lifetime,
                                  OffloadMetrics::NowUs() - allocated_at_us);
+            }
+            if (admission_bytes) {
+                admission_bytes->fetch_sub(reserved_bytes,
+                                           std::memory_order_release);
             }
         }
     };
@@ -225,6 +231,12 @@ class FileStorage {
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
+    // Reservations live through disk I/O and the caller's transfer, including
+    // local restores and promotion. RPC threads never wait for these credits.
+    std::shared_ptr<std::atomic<size_t>> restore_admission_bytes_ =
+        std::make_shared<std::atomic<size_t>>(0);
+    std::shared_ptr<std::atomic<size_t>> pinned_restore_admission_bytes_ =
+        std::make_shared<std::atomic<size_t>>(0);
     mutable Mutex client_buffer_mutex_;
     std::unordered_map<uint64_t, std::shared_ptr<AllocatedBatch>> GUARDED_BY(
         client_buffer_mutex_) client_buffer_allocated_batches_;

@@ -6339,8 +6339,10 @@ RealClient::batch_get_into_multi_buffers_internal(
                     for (auto &[key, slices] : objects) {
                         auto disk_it = valid_local_disk_ops.find(key);
                         if (disk_it == valid_local_disk_ops.end()) continue;
-                        LOG(ERROR) << "SSD read failed for key '" << key
-                                   << "': " << toString(read_result.error());
+                        if (read_result.error() != ErrorCode::BUFFER_OVERFLOW) {
+                            LOG(ERROR) << "SSD read failed for key '" << key
+                                       << "': " << toString(read_result.error());
+                        }
                         results[disk_it->second.original_index] =
                             tl::make_unexpected(read_result.error());
                     }
@@ -6868,8 +6870,10 @@ RealClient::batch_get_into_offload_object_internal(
                                              client_->GetSegmentEndpoint(), 0);
     }();
     if (!response) {
-        LOG(ERROR) << "Batch get offload object failed with error: "
-                   << response.error();
+        if (response.error() != ErrorCode::BUFFER_OVERFLOW) {
+            LOG(ERROR) << "Batch get offload object failed with error: "
+                       << response.error();
+        }
         return tl::make_unexpected(response.error());
     }
 
@@ -6960,7 +6964,7 @@ ClientRequester::batch_get_offload_object(const std::string &client_addr,
     auto result =
         invoke_rpc<&RealClient::batch_get_offload_object,
                    BatchGetOffloadObjectResponse>(client_addr, keys, sizes);
-    if (!result) {
+    if (!result && result.error() != ErrorCode::BUFFER_OVERFLOW) {
         LOG(ERROR)
             << "Failed to invoke batch_get_offload_object, client_addr = "
             << client_addr << ", error is: " << result.error();

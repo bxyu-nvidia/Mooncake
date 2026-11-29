@@ -253,12 +253,15 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
                                  : *client_buffer_allocator_;
     auto allocate_res = AllocateBatch(keys, sizes, allocator);
     if (!allocate_res && use_pinned &&
-        allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
+        (allocate_res.error() == ErrorCode::BUFFER_OVERFLOW ||
+         allocate_res.error() == ErrorCode::INVALID_PARAMS)) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
         allocate_res = AllocateBatch(keys, sizes, *client_buffer_allocator_);
     }
     if (!allocate_res) {
-        LOG(ERROR) << "Failed to allocate batch objects";
+        if (allocate_res.error() != ErrorCode::BUFFER_OVERFLOW) {
+            LOG(ERROR) << "Failed to allocate batch objects";
+        }
         return tl::make_unexpected(allocate_res.error());
     }
     auto allocated_batch = std::move(allocate_res.value());
@@ -1186,6 +1189,71 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto result = std::make_shared<AllocatedBatch>();
+    static constexpr size_t kDirectIOAlignment = 4096;
+    std::vector<size_t> allocation_sizes;
+    std::vector<size_t> charged_sizes;
+    size_t required_bytes = 0;
+    for (auto size : sizes) {
+        if (size < 0 || static_cast<uint64_t>(size) > allocator.size()) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        size_t allocation_size = std::max<size_t>(size, 1);
+        if (config_.use_uring) {
+            allocation_size = align_up(allocation_size, kDirectIOAlignment) +
+                              2 * kDirectIOAlignment;
+        }
+        const auto charged_size =
+            allocator.normalizedAllocationSize(allocation_size);
+        if (!charged_size || charged_size > allocator.size() - required_bytes) {
+            // This batch cannot fit even in an empty arena; retrying cannot
+            // help.
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        allocation_sizes.push_back(allocation_size);
+        charged_sizes.push_back(charged_size);
+        required_bytes += charged_size;
+    }
+
+    auto admission = &allocator == pinned_restore_arena_allocator_.get()
+                         ? pinned_restore_admission_bytes_
+                         : restore_admission_bytes_;
+    auto try_reserve = [&] {
+        size_t used = admission->load(std::memory_order_relaxed);
+        while (required_bytes <= allocator.size() - used) {
+            if (admission->compare_exchange_weak(used, used + required_bytes,
+                                                 std::memory_order_acquire,
+                                                 std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool admitted = try_reserve();
+    if (!admitted && &allocator == client_buffer_allocator_.get()) {
+        {
+            MutexLocker locker(&client_buffer_mutex_);
+            const auto now = std::chrono::steady_clock::now();
+            for (auto it = client_buffer_allocated_batches_.begin();
+                 it != client_buffer_allocated_batches_.end();) {
+                if (now >= it->second->lease_timeout) {
+                    it = client_buffer_allocated_batches_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        admitted = try_reserve();
+    }
+    if (!admitted) {
+        if (offload_metrics_) {
+            offload_metrics_->Add(
+                OffloadMetrics::Counter::read_buffer_admission_rejections);
+        }
+        // Keep RPC threads available for ReleaseBuffer. The caller retries.
+        return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+    }
+    result->admission_bytes = std::move(admission);
+    result->reserved_bytes = required_bytes;
     result->metrics = offload_metrics_;
     if (result->metrics) {
         result->allocated_at_us = OffloadMetrics::NowUs();
@@ -1202,44 +1270,10 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         std::chrono::steady_clock::now();
     auto lease_timeout =
         now + std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
-    static constexpr size_t kDirectIOAlignment = 4096;
-
     u_int64_t total_size = 0;
-    bool gc_triggered = false;
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (sizes[i] < 0 || sizes[i] > config_.local_buffer_size) {
-            LOG(ERROR) << "Invalid size for key " << keys[i] << ": " << sizes[i]
-                       << " (limit: " << config_.local_buffer_size << ")";
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-
         size_t data_size = static_cast<size_t>(sizes[i]);
-        size_t alloc_size = std::max<size_t>(data_size, 1);
-        if (config_.use_uring) {
-            // O_DIRECT reads need room to align the pointer and to round an
-            // unaligned file range out to full pages.
-            alloc_size = align_up(data_size, kDirectIOAlignment) +
-                         2 * kDirectIOAlignment;
-        }
-
-        auto alloc_result = allocator.allocate(alloc_size);
-        if (!alloc_result && !gc_triggered &&
-            &allocator == client_buffer_allocator_.get()) {
-            gc_triggered = true;
-            {
-                MutexLocker locker(&client_buffer_mutex_);
-                auto gc_now = std::chrono::steady_clock::now();
-                for (auto it = client_buffer_allocated_batches_.begin();
-                     it != client_buffer_allocated_batches_.end();) {
-                    if (gc_now >= it->second->lease_timeout) {
-                        it = client_buffer_allocated_batches_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            alloc_result = allocator.allocate(alloc_size);
-        }
+        auto alloc_result = allocator.allocate(allocation_sizes[i]);
         if (!alloc_result) {
             if (offload_metrics_)
                 offload_metrics_->Add(
@@ -1247,11 +1281,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
             return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
         }
 
-        result->allocated_bytes += alloc_result->size();
+        result->allocated_bytes += charged_sizes[i];
         if (offload_metrics_) {
             const auto in_use = offload_metrics_->AddGauge(
                 OffloadMetrics::Gauge::read_buffer_in_use_bytes,
-                alloc_result->size());
+                charged_sizes[i]);
             offload_metrics_->Max(OffloadMetrics::Gauge::read_buffer_peak_bytes,
                                   in_use);
         }

@@ -403,7 +403,7 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
     auto failed = FileStorageAllocateBatch(fileStorage, {"overflow"}, {1});
     EXPECT_FALSE(failed);
     EXPECT_EQ(ssd_metrics.offload->Get(
-                  OffloadMetrics::Counter::read_buffer_allocation_failures),
+                  OffloadMetrics::Counter::read_buffer_admission_rejections),
               1);
     EXPECT_EQ(ssd_metrics.offload->Get(
                   OffloadMetrics::Gauge::read_buffer_in_use_bytes),
@@ -421,6 +421,107 @@ TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {
     EXPECT_EQ(ssd_metrics.offload->Get(
                   OffloadMetrics::Gauge::read_buffer_in_use_bytes),
               0);
+}
+
+TEST_F(FileStorageTest, RestoreAdmissionAccountsForRoundingAndReleasesCredits) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 32 * 1024;
+    config.use_uring = false;
+    SsdMetric metrics;
+    FileStorage storage(config, nullptr, "localhost:9003", &metrics);
+
+    // Payloads fit in 32 KiB; allocator-rounded charges (18 + 15 KiB) do not.
+    auto impossible =
+        FileStorageAllocateBatch(storage, {"a", "b"}, {17000, 15000});
+    ASSERT_FALSE(impossible);
+    EXPECT_EQ(impossible.error(), ErrorCode::INVALID_PARAMS);
+    auto first = FileStorageAllocateBatch(storage, {"a"}, {17000});
+    ASSERT_TRUE(first);
+    auto rejected = FileStorageAllocateBatch(storage, {"b"}, {15000});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::BUFFER_OVERFLOW);
+    EXPECT_EQ(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+        18432);
+    first.value().reset();
+    auto next = FileStorageAllocateBatch(storage, {"b"}, {15000});
+    ASSERT_TRUE(next);
+    next.value().reset();
+    EXPECT_EQ(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+        0);
+    EXPECT_EQ(metrics.offload->Get(
+                  OffloadMetrics::Counter::read_buffer_allocation_failures),
+              0);
+}
+
+TEST_F(FileStorageTest,
+       ConcurrentRestoreAdmissionDoesNotPartiallyAllocateBatches) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.use_uring = true;
+    SsdMetric metrics;
+    FileStorage storage(config, nullptr, "localhost:9003", &metrics);
+    std::atomic<int> completed{0};
+    std::atomic<int> errors{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 32; ++i) {
+        readers.emplace_back([&] {
+            for (int iteration = 0; iteration < 20; ++iteration) {
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (true) {
+                    // Each batch requires 48 KiB after DirectIO padding.
+                    auto batch = FileStorageAllocateBatch(storage, {"a", "b"},
+                                                          {16384, 16384});
+                    if (batch) {
+                        std::this_thread::sleep_for(
+                            std::chrono::microseconds(100));
+                        ++completed;
+                        break;
+                    }
+                    if (batch.error() != ErrorCode::BUFFER_OVERFLOW ||
+                        std::chrono::steady_clock::now() >= deadline) {
+                        ++errors;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+            }
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    EXPECT_EQ(completed.load(), 640);
+    EXPECT_EQ(errors.load(), 0);
+    EXPECT_GT(metrics.offload->Get(
+                  OffloadMetrics::Counter::read_buffer_admission_rejections),
+              0);
+    EXPECT_EQ(metrics.offload->Get(
+                  OffloadMetrics::Counter::read_buffer_allocation_failures),
+              0);
+    EXPECT_LE(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_peak_bytes),
+        config.local_buffer_size);
+    EXPECT_EQ(
+        metrics.offload->Get(OffloadMetrics::Gauge::read_buffer_in_use_bytes),
+        0);
+}
+
+TEST_F(FileStorageTest, FailedDiskReadReleasesRestoreAdmission) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 64 * 1024;
+    config.use_uring = false;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    for (int i = 0; i < 3; ++i) {
+        auto missing = storage.BatchGet({"missing"}, {64 * 1024});
+        ASSERT_FALSE(missing);
+        EXPECT_NE(missing.error(), ErrorCode::BUFFER_OVERFLOW);
+    }
+    auto fits = FileStorageAllocateBatch(storage, {"a"}, {64 * 1024});
+    EXPECT_TRUE(fits);
 }
 
 TEST_F(FileStorageTest, GroupOffloadingKeysByBucket_bucket_keys_limit) {
